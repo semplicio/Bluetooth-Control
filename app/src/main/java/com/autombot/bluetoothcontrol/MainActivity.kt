@@ -90,7 +90,7 @@ class MainActivity : ComponentActivity() {
                     val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
                     @Suppress("DEPRECATION")
                     val rssi = intent.getShortExtra(BluetoothDevice.EXTRA_RSSI, Short.MIN_VALUE).toInt()
-                    if (device != null) addDevice(device, rssi.takeIf { it != Short.MIN_VALUE })
+                    if (device != null) addDevice(device, rssi.takeIf { it != Short.MIN_VALUE.toInt() })
                 }
                 BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> {
                     if (!bleScanning) {
