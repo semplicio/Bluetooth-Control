@@ -2,15 +2,22 @@ package com.autombot.bluetoothcontrol
 
 import android.Manifest
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -34,7 +41,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -44,19 +50,24 @@ data class NearbyDevice(
     val name: String,
     val rssi: Int?,
     val bonded: Boolean,
-    val deviceType: Int
+    val deviceType: Int,
+    val majorClass: Int?
 )
 
 class MainActivity : ComponentActivity() {
     private val devices = mutableStateListOf<NearbyDevice>()
+    private val priorityAddresses = mutableStateListOf<String>()
     private var status by mutableStateOf("Pronto para pesquisar")
     private var scanning by mutableStateOf(false)
     private var receiverRegistered = false
+    private var bleScanning = false
+    private lateinit var preferences: SharedPreferences
+    private val handler = Handler(Looper.getMainLooper())
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
-            val allGranted = grants.values.all { it }
-            if (allGranted) startDiscovery() else status = "Permissões Bluetooth não concedidas"
+            if (grants.values.all { it }) startDiscovery()
+            else status = "Permissões Bluetooth não concedidas"
         }
 
     private val enableBluetoothLauncher =
@@ -64,6 +75,12 @@ class MainActivity : ComponentActivity() {
             if (isBluetoothEnabled()) requestBluetoothPermissions()
             else status = "Bluetooth permanece desligado"
         }
+
+    private val finishScan = Runnable {
+        stopBleScan()
+        scanning = false
+        status = "Pesquisa concluída · ${devices.size} dispositivo(s)"
+    }
 
     private val discoveryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -76,15 +93,41 @@ class MainActivity : ComponentActivity() {
                     if (device != null) addDevice(device, rssi.takeIf { it != Short.MIN_VALUE })
                 }
                 BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> {
-                    scanning = false
-                    status = "Pesquisa concluída · ${devices.size} dispositivo(s)"
+                    if (!bleScanning) {
+                        scanning = false
+                        status = "Pesquisa concluída · ${devices.size} dispositivo(s)"
+                    } else {
+                        status = "Bluetooth clássico concluído; aguardando BLE…"
+                    }
+                }
+                BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
+                    @Suppress("DEPRECATION")
+                    val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
+                    if (device != null) addDevice(device, null)
                 }
             }
         }
     }
 
+    private val bleCallback = object : ScanCallback() {
+        override fun onScanResult(callbackType: Int, result: ScanResult) {
+            addDevice(result.device, result.rssi)
+        }
+
+        override fun onBatchScanResults(results: MutableList<ScanResult>) {
+            results.forEach { addDevice(it.device, it.rssi) }
+        }
+
+        override fun onScanFailed(errorCode: Int) {
+            bleScanning = false
+            status = "Falha na pesquisa BLE (código $errorCode)"
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        preferences = getSharedPreferences("bluetooth_control", Context.MODE_PRIVATE)
+        priorityAddresses.addAll(preferences.getStringSet("priority_devices", emptySet()).orEmpty())
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -92,8 +135,10 @@ class MainActivity : ComponentActivity() {
                         status = status,
                         scanning = scanning,
                         devices = devices,
+                        priorityAddresses = priorityAddresses,
                         onScan = ::beginScan,
-                        onPair = ::requestPairing
+                        onPair = ::requestPairing,
+                        onTogglePriority = ::togglePriority
                     )
                 }
             }
@@ -105,12 +150,10 @@ class MainActivity : ComponentActivity() {
         return manager.adapter
     }
 
-    private fun isBluetoothEnabled(): Boolean {
-        return try {
-            bluetoothAdapter()?.isEnabled == true
-        } catch (_: SecurityException) {
-            false
-        }
+    private fun isBluetoothEnabled(): Boolean = try {
+        bluetoothAdapter()?.isEnabled == true
+    } catch (_: SecurityException) {
+        false
     }
 
     private fun beginScan() {
@@ -123,18 +166,11 @@ class MainActivity : ComponentActivity() {
 
     private fun requestBluetoothPermissions() {
         val required = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            arrayOf(
-                Manifest.permission.BLUETOOTH_SCAN,
-                Manifest.permission.BLUETOOTH_CONNECT
-            )
+            arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
         } else {
             arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
         }
-
-        val missing = required.filter {
-            checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
-        }
-
+        val missing = required.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isEmpty()) startDiscovery()
         else permissionLauncher.launch(missing.toTypedArray())
     }
@@ -146,20 +182,37 @@ class MainActivity : ComponentActivity() {
             status = "Este aparelho não oferece Bluetooth"
             return
         }
-
         try {
-            if (adapter.isDiscovering) adapter.cancelDiscovery()
+            stopCurrentScan()
             devices.clear()
-
-            // Mostra primeiro os dispositivos já pareados.
             adapter.bondedDevices.forEach { addDevice(it, null) }
-
             registerDiscoveryReceiver()
-            scanning = adapter.startDiscovery()
-            status = if (scanning) "Pesquisando dispositivos próximos…" else "Não foi possível iniciar a pesquisa"
+
+            val classicStarted = adapter.startDiscovery()
+            val scanner = adapter.bluetoothLeScanner
+            if (scanner != null) {
+                val settings = ScanSettings.Builder()
+                    .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                    .build()
+                scanner.startScan(null, settings, bleCallback)
+                bleScanning = true
+            }
+            scanning = classicStarted || bleScanning
+            status = when {
+                classicStarted && bleScanning -> "Pesquisando Bluetooth clássico e BLE…"
+                classicStarted -> "Pesquisando dispositivos Bluetooth clássicos…"
+                bleScanning -> "Pesquisando dispositivos BLE…"
+                else -> "Não foi possível iniciar a pesquisa"
+            }
+            if (scanning) handler.postDelayed(finishScan, 15_000L)
         } catch (_: SecurityException) {
             scanning = false
+            bleScanning = false
             status = "Permissão Bluetooth insuficiente"
+        } catch (_: IllegalStateException) {
+            scanning = false
+            bleScanning = false
+            status = "Bluetooth indisponível no momento"
         }
     }
 
@@ -168,6 +221,7 @@ class MainActivity : ComponentActivity() {
         val filter = IntentFilter().apply {
             addAction(BluetoothDevice.ACTION_FOUND)
             addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
+            addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(discoveryReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -187,13 +241,25 @@ class MainActivity : ComponentActivity() {
                 name = name,
                 rssi = rssi,
                 bonded = device.bondState == BluetoothDevice.BOND_BONDED,
-                deviceType = device.type
+                deviceType = device.type,
+                majorClass = try { device.bluetoothClass?.majorDeviceClass } catch (_: SecurityException) { null }
             )
             val index = devices.indexOfFirst { it.address == item.address }
-            if (index >= 0) devices[index] = item else devices.add(item)
+            if (index >= 0) {
+                val old = devices[index]
+                devices[index] = item.copy(rssi = item.rssi ?: old.rssi, name = if (item.name == "Dispositivo sem nome") old.name else item.name)
+            } else {
+                devices.add(item)
+            }
         } catch (_: SecurityException) {
             status = "O Android bloqueou o acesso aos detalhes do dispositivo"
         }
+    }
+
+    private fun togglePriority(address: String) {
+        if (priorityAddresses.contains(address)) priorityAddresses.remove(address)
+        else priorityAddresses.add(address)
+        preferences.edit().putStringSet("priority_devices", priorityAddresses.toSet()).apply()
     }
 
     @Suppress("MissingPermission")
@@ -201,10 +267,11 @@ class MainActivity : ComponentActivity() {
         val device = bluetoothAdapter()?.getRemoteDevice(address) ?: return
         try {
             if (device.bondState == BluetoothDevice.BOND_BONDED) {
-                status = "Dispositivo já pareado. A conexão de áudio é gerenciada pelo Android."
+                status = "Dispositivo pareado. A conexão de áudio depende do Android e do equipamento."
             } else {
                 val started = device.createBond()
-                status = if (started) "Solicitação de pareamento enviada" else "Não foi possível solicitar pareamento"
+                status = if (started) "Solicitação de pareamento enviada; confirme no dispositivo se solicitado."
+                else "Não foi possível solicitar pareamento"
             }
         } catch (_: SecurityException) {
             status = "Permissão para pareamento não concedida"
@@ -213,14 +280,32 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onDestroy() {
-        if (scanning) {
-            try {
-                bluetoothAdapter()?.cancelDiscovery()
-            } catch (_: SecurityException) {
-                // O estado pode ter mudado durante o encerramento.
-            }
+    @Suppress("MissingPermission")
+    private fun stopBleScan() {
+        if (!bleScanning) return
+        try {
+            bluetoothAdapter()?.bluetoothLeScanner?.stopScan(bleCallback)
+        } catch (_: SecurityException) {
+            // A permissão pode ter sido revogada enquanto a pesquisa estava ativa.
+        } finally {
+            bleScanning = false
         }
+    }
+
+    @Suppress("MissingPermission")
+    private fun stopCurrentScan() {
+        handler.removeCallbacks(finishScan)
+        stopBleScan()
+        try {
+            bluetoothAdapter()?.let { if (it.isDiscovering) it.cancelDiscovery() }
+        } catch (_: SecurityException) {
+            // O estado do Bluetooth pode ter mudado.
+        }
+        scanning = false
+    }
+
+    override fun onDestroy() {
+        stopCurrentScan()
         if (receiverRegistered) {
             try {
                 unregisterReceiver(discoveryReceiver)
@@ -238,9 +323,17 @@ private fun Dashboard(
     status: String,
     scanning: Boolean,
     devices: List<NearbyDevice>,
+    priorityAddresses: List<String>,
     onScan: () -> Unit,
-    onPair: (String) -> Unit
+    onPair: (String) -> Unit,
+    onTogglePriority: (String) -> Unit
 ) {
+    val orderedDevices = devices.sortedWith(
+        compareByDescending<NearbyDevice> { priorityAddresses.contains(it.address) }
+            .thenByDescending { it.rssi ?: -127 }
+            .thenBy { it.name.lowercase() }
+    )
+
     Column(
         modifier = Modifier.fillMaxSize().padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -248,7 +341,7 @@ private fun Dashboard(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
                 Text("Bluetooth Control", style = MaterialTheme.typography.headlineSmall)
-                Text("Device Manager", style = MaterialTheme.typography.bodyMedium,
+                Text("Device Manager · Android", style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Text("ᛒ", style = MaterialTheme.typography.headlineLarge, color = MaterialTheme.colorScheme.primary)
@@ -265,37 +358,47 @@ private fun Dashboard(
         }
 
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Dispositivos encontrados", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.weight(1f))
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Dispositivos encontrados", style = MaterialTheme.typography.titleMedium)
+                Text("${priorityAddresses.size} dispositivo(s) prioritário(s)", style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             Text("${devices.size}", style = MaterialTheme.typography.titleMedium)
         }
 
-        if (devices.isEmpty()) {
+        if (orderedDevices.isEmpty()) {
             Text("Nenhum dispositivo listado. Inicie uma varredura.", color = MaterialTheme.colorScheme.onSurfaceVariant)
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(devices, key = { it.address }) { device ->
+                items(orderedDevices, key = { it.address }) { device ->
+                    val priority = priorityAddresses.contains(device.address)
                     Card(modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(device.name, style = MaterialTheme.typography.titleSmall)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(device.name, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                                if (priority) Text("PRIORITÁRIO", color = MaterialTheme.colorScheme.primary,
+                                    style = MaterialTheme.typography.labelSmall)
+                            }
                             Text(device.address, style = MaterialTheme.typography.bodySmall)
                             Text(
                                 buildString {
                                     append(if (device.bonded) "Pareado" else "Não pareado")
                                     append(" · ")
-                                    append(when (device.deviceType) {
-                                        BluetoothDevice.DEVICE_TYPE_CLASSIC -> "Bluetooth clássico"
-                                        BluetoothDevice.DEVICE_TYPE_LE -> "Bluetooth LE"
-                                        BluetoothDevice.DEVICE_TYPE_DUAL -> "Dual mode"
-                                        else -> "Tipo desconhecido"
-                                    })
-                                    device.rssi?.let { append(" · RSSI ${it} dBm") }
+                                    append(deviceTypeLabel(device.deviceType))
+                                    append(" · ")
+                                    append(categoryLabel(device.majorClass, device.deviceType))
+                                    device.rssi?.let { append(" · RSSI $it dBm") }
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            OutlinedButton(onClick = { onPair(device.address) }) {
-                                Text(if (device.bonded) "Ver status" else "Solicitar pareamento")
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(onClick = { onPair(device.address) }) {
+                                    Text(if (device.bonded) "Status do pareamento" else "Parear")
+                                }
+                                OutlinedButton(onClick = { onTogglePriority(device.address) }) {
+                                    Text(if (priority) "Remover prioridade" else "Dar prioridade")
+                                }
                             }
                         }
                     }
@@ -303,4 +406,24 @@ private fun Dashboard(
             }
         }
     }
+}
+
+private fun deviceTypeLabel(type: Int): String = when (type) {
+    BluetoothDevice.DEVICE_TYPE_CLASSIC -> "Bluetooth clássico"
+    BluetoothDevice.DEVICE_TYPE_LE -> "Bluetooth LE"
+    BluetoothDevice.DEVICE_TYPE_DUAL -> "Dual mode"
+    else -> "Tipo desconhecido"
+}
+
+private fun categoryLabel(majorClass: Int?, type: Int): String = when (majorClass) {
+    BluetoothClass.Device.Major.AUDIO_VIDEO -> "Áudio/vídeo"
+    BluetoothClass.Device.Major.PHONE -> "Telefone"
+    BluetoothClass.Device.Major.COMPUTER -> "Computador"
+    BluetoothClass.Device.Major.PERIPHERAL -> "Periférico"
+    BluetoothClass.Device.Major.NETWORKING -> "Rede"
+    BluetoothClass.Device.Major.IMAGING -> "Imagem"
+    BluetoothClass.Device.Major.WEARABLE -> "Vestível"
+    BluetoothClass.Device.Major.TOY -> "Brinquedo"
+    BluetoothClass.Device.Major.HEALTH -> "Saúde"
+    else -> if (type == BluetoothDevice.DEVICE_TYPE_LE) "Acessório BLE" else "Categoria não identificada"
 }
