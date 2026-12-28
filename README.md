@@ -12,6 +12,9 @@ Implementado nesta etapa:
 - Exibição de nome, endereço, tipo, categoria aproximada e RSSI.
 - Lista local de dispositivos prioritários, persistida em SharedPreferences.
 - Solicitação de pareamento pelo fluxo padrão do Android.
+- Consulta das saídas de áudio Bluetooth atualmente expostas pelo Android (A2DP, SCO e LE Audio quando disponível).
+- Atalho para as configurações Bluetooth do sistema para concluir a conexão de áudio de forma autorizada.
+- Histórico local em memória das últimas 30 leituras RSSI por dispositivo, com gráfico de tendência durante a sessão.
 - GitHub Actions para compilar e publicar o APK debug como artefato da execução.
 
 ## Limites técnicos importantes
@@ -49,6 +52,7 @@ O workflow `.github/workflows/android.yml` compila em pushes na branch `main`, p
 
 1. Melhorar filtros e classificação dos dispositivos.
 2. Adicionar armazenamento Room e histórico.
-3. Adicionar detalhes do dispositivo e fluxo guiado de conexão/pareamento.
+3. Expandir o diagnóstico de áudio e validar A2DP/LE Audio em aparelhos reais.
+4. Criar uma camada de integração opcional com SDR externo para análise passiva do espectro, sem transmissão.
 4. Investigar integrações específicas de fabricantes para troca autorizada de conexão.
 5. Testar em aparelhos Android reais e ajustar permissões por versão.
