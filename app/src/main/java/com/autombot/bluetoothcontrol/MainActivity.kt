@@ -103,7 +103,21 @@ class MainActivity : ComponentActivity() {
                 BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
                     @Suppress("DEPRECATION")
                     val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
-                    if (device != null) addDevice(device, null)
+                    if (device != null) {
+                        addDevice(device, null)
+                        val bondState = intent.getIntExtra(
+                            BluetoothDevice.EXTRA_BOND_STATE,
+                            BluetoothDevice.BOND_NONE
+                        )
+                        status = when (bondState) {
+                            BluetoothDevice.BOND_BONDING ->
+                                "Pareamento em andamento com ${device.name ?: "dispositivo"}. Siga a confirmação exibida pelo Android."
+                            BluetoothDevice.BOND_BONDED ->
+                                "Pareamento concluído com ${device.name ?: "dispositivo"}."
+                            else ->
+                                "Pareamento não concluído ou cancelado. Verifique se o dispositivo está em modo de pareamento e se exige PIN."
+                        }
+                    }
                 }
             }
         }
@@ -270,8 +284,11 @@ class MainActivity : ComponentActivity() {
                 status = "Dispositivo pareado. A conexão de áudio depende do Android e do equipamento."
             } else {
                 val started = device.createBond()
-                status = if (started) "Solicitação de pareamento enviada; confirme no dispositivo se solicitado."
-                else "Não foi possível solicitar pareamento"
+                status = if (started) {
+                    "Solicitação enviada para ${device.name ?: "dispositivo"}. O Android negociará o método de segurança: se ambos aceitarem pareamento sem PIN (Just Works), não será necessário código; caso contrário, siga a solicitação de PIN ou confirmação do sistema."
+                } else {
+                    "O Android não conseguiu iniciar o pareamento. Verifique se o dispositivo está próximo, ligado e em modo de pareamento."
+                }
             }
         } catch (_: SecurityException) {
             status = "Permissão para pareamento não concedida"
@@ -351,6 +368,11 @@ private fun Dashboard(
             Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("RADAR BLUETOOTH", style = MaterialTheme.typography.titleMedium)
                 Text(status, style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    "O pareamento sem PIN (Just Works) só é possível quando o próprio dispositivo oferece esse método. O Android não permite que o aplicativo remova ou ignore a exigência de código definida pelo equipamento.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 Button(onClick = onScan, modifier = Modifier.fillMaxWidth(), enabled = !scanning) {
                     Text(if (scanning) "PESQUISANDO…" else "INICIAR VARREDURA")
                 }
