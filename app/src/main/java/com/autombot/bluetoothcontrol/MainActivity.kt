@@ -5,6 +5,9 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
@@ -21,6 +24,7 @@ import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -42,6 +46,8 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 
@@ -57,6 +63,13 @@ data class NearbyDevice(
 class MainActivity : ComponentActivity() {
     private val devices = mutableStateListOf<NearbyDevice>()
     private val priorityAddresses = mutableStateListOf<String>()
+    private val rssiHistory = androidx.compose.runtime.mutableStateMapOf<String, List<Int>>()
+    private val audioOutputs = mutableStateListOf<String>()
+    private lateinit var audioManager: AudioManager
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = refreshAudioOutputs()
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = refreshAudioOutputs()
+    }
     private var status by mutableStateOf("Pronto para pesquisar")
     private var scanning by mutableStateOf(false)
     private var receiverRegistered = false
@@ -141,6 +154,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         preferences = getSharedPreferences("bluetooth_control", Context.MODE_PRIVATE)
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        refreshAudioOutputs()
+        audioManager.registerAudioDeviceCallback(audioDeviceCallback, handler)
         priorityAddresses.addAll(preferences.getStringSet("priority_devices", emptySet()).orEmpty())
         setContent {
             MaterialTheme {
@@ -150,8 +166,11 @@ class MainActivity : ComponentActivity() {
                         scanning = scanning,
                         devices = devices,
                         priorityAddresses = priorityAddresses,
+                        rssiHistory = rssiHistory,
+                        audioOutputs = audioOutputs,
                         onScan = ::beginScan,
                         onPair = ::requestPairing,
+                        onOpenBluetoothSettings = ::openBluetoothSettings,
                         onTogglePriority = ::togglePriority
                     )
                 }
@@ -250,6 +269,7 @@ class MainActivity : ComponentActivity() {
     private fun addDevice(device: BluetoothDevice, rssi: Int?) {
         try {
             val name = device.name?.takeIf { it.isNotBlank() } ?: "Dispositivo sem nome"
+            recordRssi(device.address, rssi)
             val item = NearbyDevice(
                 address = device.address,
                 name = name,
@@ -270,6 +290,48 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun refreshAudioOutputs() {
+        if (!::audioManager.isInitialized) return
+        try {
+            val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                .filter { it.type in setOf(
+                    AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                    AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                    AudioDeviceInfo.TYPE_BLE_HEADSET,
+                    AudioDeviceInfo.TYPE_BLE_SPEAKER
+                ) }
+                .map { device ->
+                    val kind = when (device.type) {
+                        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "Bluetooth A2DP"
+                        AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "Bluetooth mãos-livres (SCO)"
+                        AudioDeviceInfo.TYPE_BLE_HEADSET -> "Fone Bluetooth LE"
+                        AudioDeviceInfo.TYPE_BLE_SPEAKER -> "Alto-falante Bluetooth LE"
+                        else -> "Bluetooth"
+                    }
+                    "$kind · ${device.productName}"
+                }
+            audioOutputs.clear()
+            audioOutputs.addAll(outputs.distinct())
+        } catch (_: SecurityException) {
+            audioOutputs.clear()
+            audioOutputs.add("Permissão Bluetooth necessária para consultar saídas")
+        }
+    }
+
+    private fun openBluetoothSettings() {
+        try {
+            startActivity(Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS))
+        } catch (_: Exception) {
+            status = "Não foi possível abrir as configurações Bluetooth do Android"
+        }
+    }
+
+    private fun recordRssi(address: String, value: Int?) {
+        if (value == null || value !in -127..20) return
+        val previous = rssiHistory[address].orEmpty()
+        rssiHistory[address] = (previous + value).takeLast(30)
+    }
+
     private fun togglePriority(address: String) {
         if (priorityAddresses.contains(address)) priorityAddresses.remove(address)
         else priorityAddresses.add(address)
@@ -281,7 +343,8 @@ class MainActivity : ComponentActivity() {
         val device = bluetoothAdapter()?.getRemoteDevice(address) ?: return
         try {
             if (device.bondState == BluetoothDevice.BOND_BONDED) {
-                status = "Dispositivo pareado. A conexão de áudio depende do Android e do equipamento."
+                status = "Dispositivo já pareado. Abra as configurações Bluetooth para selecionar Conectar ou a saída de áudio."
+                openBluetoothSettings()
             } else {
                 val started = device.createBond()
                 status = if (started) {
@@ -323,6 +386,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         stopCurrentScan()
+        if (::audioManager.isInitialized) audioManager.unregisterAudioDeviceCallback(audioDeviceCallback)
         if (receiverRegistered) {
             try {
                 unregisterReceiver(discoveryReceiver)
@@ -336,13 +400,36 @@ class MainActivity : ComponentActivity() {
 }
 
 @androidx.compose.runtime.Composable
+private fun RssiSparkline(samples: List<Int>) {
+    val lineColor = MaterialTheme.colorScheme.primary
+    Canvas(modifier = Modifier.fillMaxWidth().height(42.dp)) {
+        if (samples.size < 2) return@Canvas
+        val minValue = (samples.minOrNull() ?: -100).toFloat()
+        val maxValue = (samples.maxOrNull() ?: -20).toFloat()
+        val range = (maxValue - minValue).coerceAtLeast(1f)
+        val points = samples.mapIndexed { index, value ->
+            Offset(
+                x = size.width * index / (samples.size - 1).toFloat(),
+                y = size.height - ((value - minValue) / range) * size.height
+            )
+        }
+        for (index in 0 until points.lastIndex) {
+            drawLine(lineColor, points[index], points[index + 1], strokeWidth = 3f)
+        }
+    }
+}
+
+@androidx.compose.runtime.Composable
 private fun Dashboard(
     status: String,
     scanning: Boolean,
     devices: List<NearbyDevice>,
     priorityAddresses: List<String>,
+    rssiHistory: Map<String, List<Int>>,
+    audioOutputs: List<String>,
     onScan: () -> Unit,
     onPair: (String) -> Unit,
+    onOpenBluetoothSettings: () -> Unit,
     onTogglePriority: (String) -> Unit
 ) {
     val orderedDevices = devices.sortedWith(
@@ -376,6 +463,27 @@ private fun Dashboard(
                 Button(onClick = onScan, modifier = Modifier.fillMaxWidth(), enabled = !scanning) {
                     Text(if (scanning) "PESQUISANDO…" else "INICIAR VARREDURA")
                 }
+            }
+        }
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("SAÍDAS DE ÁUDIO BLUETOOTH", style = MaterialTheme.typography.titleMedium)
+                if (audioOutputs.isEmpty()) {
+                    Text("Nenhuma saída Bluetooth de áudio ativa detectada pelo Android.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else {
+                    audioOutputs.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+                }
+                OutlinedButton(onClick = onOpenBluetoothSettings, modifier = Modifier.fillMaxWidth()) {
+                    Text("Gerenciar conexão no Android")
+                }
+            }
+        }
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("RF ANALYZER · MONITORAMENTO PASSIVO", style = MaterialTheme.typography.titleMedium)
+                Text("Histórico de até 30 leituras RSSI por dispositivo detectado. O Android não disponibiliza o espectro RF bruto para aplicativos comuns; integração SDR ficará como etapa externa.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
 
@@ -414,9 +522,14 @@ private fun Dashboard(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            val samples = rssiHistory[device.address].orEmpty()
+                            if (samples.isNotEmpty()) {
+                                Text("Sinal: atual ${samples.last()} dBm · mínimo ${samples.minOrNull()} dBm · máximo ${samples.maxOrNull()} dBm", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                RssiSparkline(samples)
+                            }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(onClick = { onPair(device.address) }) {
-                                    Text(if (device.bonded) "Status do pareamento" else "Parear")
+                                    Text(if (device.bonded) "Gerenciar conexão" else "Parear")
                                 }
                                 OutlinedButton(onClick = { onTogglePriority(device.address) }) {
                                     Text(if (priority) "Remover prioridade" else "Dar prioridade")
