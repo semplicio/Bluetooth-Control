@@ -73,6 +73,7 @@ class MainActivity : ComponentActivity() {
     }
     private var status by mutableStateOf("Pronto para pesquisar")
     private var scanning by mutableStateOf(false)
+    private var selectedProximityAddress by mutableStateOf<String?>(null)
     private var receiverRegistered = false
     private var bleScanning = false
     private lateinit var preferences: SharedPreferences
@@ -169,7 +170,9 @@ class MainActivity : ComponentActivity() {
                         priorityAddresses = priorityAddresses,
                         rssiHistory = rssiHistory,
                         audioOutputs = audioOutputs,
+                        selectedProximityAddress = selectedProximityAddress,
                         onScan = ::beginScan,
+                        onTestProximity = ::startProximityTest,
                         onPair = ::requestPairing,
                         onOpenBluetoothSettings = ::openBluetoothSettings,
                         onTogglePriority = ::togglePriority
@@ -210,7 +213,7 @@ class MainActivity : ComponentActivity() {
     }
 
     @Suppress("MissingPermission")
-    private fun startDiscovery() {
+    private fun startDiscovery(preserveDevices: Boolean = false) {
         val adapter = bluetoothAdapter()
         if (adapter == null) {
             status = "Este aparelho não oferece Bluetooth"
@@ -218,8 +221,10 @@ class MainActivity : ComponentActivity() {
         }
         try {
             stopCurrentScan()
-            devices.clear()
-            adapter.bondedDevices.forEach { addDevice(it, null) }
+            if (!preserveDevices) {
+                devices.clear()
+                adapter.bondedDevices.forEach { addDevice(it, null) }
+            }
             registerDiscoveryReceiver()
 
             val classicStarted = adapter.startDiscovery()
@@ -248,6 +253,23 @@ class MainActivity : ComponentActivity() {
             bleScanning = false
             status = "Bluetooth indisponível no momento"
         }
+    }
+
+    private fun startProximityTest(address: String) {
+        selectedProximityAddress = address
+        status = "Teste passivo de proximidade iniciado. Aproxime-se ou afaste-se do dispositivo e acompanhe o RSSI."
+        if (!isBluetoothEnabled()) {
+            enableBluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+            return
+        }
+        val required = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        val missing = required.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isEmpty()) startDiscovery(preserveDevices = true)
+        else permissionLauncher.launch(missing.toTypedArray())
     }
 
     private fun registerDiscoveryReceiver() {
@@ -428,7 +450,9 @@ private fun Dashboard(
     priorityAddresses: List<String>,
     rssiHistory: Map<String, List<Int>>,
     audioOutputs: List<String>,
+    selectedProximityAddress: String?,
     onScan: () -> Unit,
+    onTestProximity: (String) -> Unit,
     onPair: (String) -> Unit,
     onOpenBluetoothSettings: () -> Unit,
     onTogglePriority: (String) -> Unit
@@ -440,7 +464,7 @@ private fun Dashboard(
     )
 
     Column(
-        modifier = Modifier.fillMaxSize().padding(20.dp),
+        modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -483,8 +507,8 @@ private fun Dashboard(
 
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("RF ANALYZER · MONITORAMENTO PASSIVO", style = MaterialTheme.typography.titleMedium)
-                Text("Histórico de até 30 leituras RSSI por dispositivo detectado. O Android não disponibiliza o espectro RF bruto para aplicativos comuns; integração SDR ficará como etapa externa.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("MONITORAMENTO PASSIVO", style = MaterialTheme.typography.titleSmall)
+                Text("RSSI e tendência do sinal. Não é transmissão RF nem leitura de espectro.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
 
@@ -500,7 +524,7 @@ private fun Dashboard(
         if (orderedDevices.isEmpty()) {
             Text("Nenhum dispositivo listado. Inicie uma varredura.", color = MaterialTheme.colorScheme.onSurfaceVariant)
         } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(orderedDevices, key = { it.address }) { device ->
                     val priority = priorityAddresses.contains(device.address)
                     Card(modifier = Modifier.fillMaxWidth()) {
@@ -528,7 +552,23 @@ private fun Dashboard(
                                 Text("Sinal: atual ${samples.last()} dBm · mínimo ${samples.minOrNull()} dBm · máximo ${samples.maxOrNull()} dBm", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 RssiSparkline(samples)
                             }
+                            if (selectedProximityAddress == device.address) {
+                                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
+                                    Column(modifier = Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Text("TESTE DE PROXIMIDADE ATIVO", style = MaterialTheme.typography.labelMedium)
+                                        Text(
+                                            samples.lastOrNull()?.let { "Sinal atual: $it dBm · " + rssiQuality(it) }
+                                                ?: "Aguardando leitura de sinal…",
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                        Text("Aproxime-se e compare as leituras. O RSSI é uma estimativa, não mede distância exata.", style = MaterialTheme.typography.bodySmall)
+                                    }
+                                }
+                            }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(onClick = { onTestProximity(device.address) }) {
+                                    Text(if (selectedProximityAddress == device.address) "Atualizar proximidade" else "Testar proximidade")
+                                }
                                 OutlinedButton(onClick = { onPair(device.address) }) {
                                     Text(if (device.bonded) "Gerenciar conexão" else "Parear")
                                 }
@@ -542,6 +582,14 @@ private fun Dashboard(
             }
         }
     }
+}
+
+private fun rssiQuality(rssi: Int): String = when {
+    rssi >= -55 -> "muito forte"
+    rssi >= -67 -> "forte"
+    rssi >= -75 -> "moderado"
+    rssi >= -85 -> "fraco"
+    else -> "muito fraco"
 }
 
 private fun deviceTypeLabel(type: Int): String = when (type) {
